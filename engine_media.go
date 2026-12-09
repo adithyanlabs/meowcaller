@@ -1026,6 +1026,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
 	lateAudio := newLateAudioFilter()
 	var lateAudioDropped uint64
+	var statFrames, statBytes uint64
+	var statRms float64
+	statWindow := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1313,6 +1316,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		lateAudio.accept(vh.Ssrc, vh.SequenceNumber)
+		statFrames++
+		statBytes += uint64(n)
+		if r := rmsFloat32(audio.PCM); r > statRms {
+			statRms = r
+		}
+		if time.Since(statWindow) >= time.Second {
+			log.Info().Uint64("frames", statFrames).Uint64("avg_bytes", statBytes/statFrames).Float64("max_rms", statRms).Uint64("late_dropped", lateAudioDropped).Uint64("unprotect_failed", unprotectFail).Msg("inbound audio")
+			statFrames, statBytes, statRms = 0, 0, 0
+			statWindow = time.Now()
+		}
 		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
 		e.c.diag.Emit("rtp", map[string]any{
 			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
