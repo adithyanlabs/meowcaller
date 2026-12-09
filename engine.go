@@ -1020,7 +1020,9 @@ func (e *engine) recordPeerLatency(ev *events.CallRelayLatency) {
 		ag := te.AttrGetter()
 		name := ag.String("relay_name")
 		if lat := decodeLatency(ag.String("latency")); name != "" && lat > 0 {
-			m.peerLatency[name] = lat
+			if prev, ok := m.peerLatency[name]; !ok || lat < prev {
+				m.peerLatency[name] = lat
+			}
 		}
 	}
 	callID := ev.CallID
@@ -2008,6 +2010,22 @@ func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 		}
 	}
 	return nil
+}
+
+func secondaryRelayEndpoint(rd *relayData, primary *relayEndpoint) *relayEndpoint {
+	var best *relayEndpoint
+	var bestLatency uint32
+	for i := range rd.endpoints {
+		ep := &rd.endpoints[i]
+		if rd.failed[i] || len(ep.addresses) == 0 || ep.relayName == primary.relayName {
+			continue
+		}
+		lat, known := rd.latency[ep.relayName]
+		if best == nil || (known && (bestLatency == 0 || lat < bestLatency)) {
+			best, bestLatency = ep, lat
+		}
+	}
+	return best
 }
 
 func webVariant(ep *relayEndpoint) (relayAddress, bool) {

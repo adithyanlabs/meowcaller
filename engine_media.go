@@ -237,6 +237,49 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 	return ch, allocate, nil
 }
 
+func (e *engine) connectSecondary(ctx context.Context, rd *relayData, ep *relayEndpoint, streamSsrcs [9]uint32) (*relay.RelayMediaChannel, []byte, relayAddress, error) {
+	log := e.c.log
+	candidates := []relayAddress{ep.addresses[0]}
+	if ep.webTried && ep.offered != (relayAddress{}) {
+		candidates = []relayAddress{ep.addresses[0], ep.offered}
+	} else if alt, ok := webVariant(ep); ok {
+		candidates = []relayAddress{alt, ep.addresses[0]}
+	}
+	if int(ep.tokenID) >= len(rd.relayTokens) || rd.relayTokens[ep.tokenID] == nil {
+		return nil, nil, relayAddress{}, fmt.Errorf("no relay token #%d", ep.tokenID)
+	}
+	if len(rd.relayKeyASCII) == 0 {
+		return nil, nil, relayAddress{}, fmt.Errorf("relay has no <key>")
+	}
+	var lastErr error
+	for _, a := range candidates {
+		addr := &net.UDPAddr{IP: net.ParseIP(a.ipv4), Port: int(a.port)}
+		dialCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		ch, err := e.dialRelay(dialCtx, addr)
+		cancel()
+		if err != nil {
+			lastErr = err
+			log.Warn().Err(err).Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("second relay unreachable")
+			continue
+		}
+		endpointXor, ok := stun.EncodeXorRelayEndpoint(a.ipv4, a.port, log)
+		if !ok {
+			ch.Close()
+			return nil, nil, relayAddress{}, fmt.Errorf("bad endpoint XOR")
+		}
+		var tx [12]byte
+		_, _ = rand.Read(tx[:])
+		allocate := stun.BuildWasmStunAllocateRequestWithStreamSsrcs(tx, rd.relayTokens[ep.tokenID], endpointXor, streamSsrcs, rd.relayKeyASCII, log)
+		if _, err := ch.Send(allocate); err != nil {
+			ch.Close()
+			lastErr = fmt.Errorf("allocate send: %w", err)
+			continue
+		}
+		return ch, allocate, a, nil
+	}
+	return nil, nil, relayAddress{}, lastErr
+}
+
 // dialRelay opens the relay media DataChannel to addr, giving up after 12 s.
 func (e *engine) dialRelay(ctx context.Context, addr *net.UDPAddr) (*relay.RelayMediaChannel, error) {
 	type result struct {
@@ -350,7 +393,34 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch := newRelayLink(relayCh, getMediaRelayEndpoint(rd, inbound))
+	primaryEndpoint := getMediaRelayEndpoint(rd, inbound)
+	var link relayChannel = relayCh
+	e.mu.Lock()
+	dualEligible := !inbound && e.calls[callID] != nil && !e.calls[callID].group
+	e.mu.Unlock()
+	if dualEligible && primaryEndpoint != nil {
+		dual := newDualRelayChannel(log, relayCh, allocate, primaryEndpoint.relayName)
+		link = dual
+		if second := secondaryRelayEndpoint(rd, primaryEndpoint); second != nil {
+			go func() {
+				sch, salloc, saddr, err := e.connectSecondary(ctx, rd, second, streamSsrcs)
+				if err != nil {
+					log.Warn().Err(err).Str("relay_name", second.relayName).Msg("second relay not available, media stays on the first")
+					return
+				}
+				if !dual.attachSecondary(sch, salloc, second.relayName) {
+					sch.Close()
+					return
+				}
+				var ptx [12]byte
+				_, _ = rand.Read(ptx[:])
+				ping := stun.BuildWhatsappPing(ptx, log)
+				_, _ = sch.Send(ping[:])
+				log.Info().Str("relay_name", second.relayName).Str("addr", fmt.Sprintf("%s:%d", saddr.ipv4, saddr.port)).Msg("second relay connected, media goes to both relays")
+			}()
+		}
+	}
+	ch := newRelayLink(link, primaryEndpoint)
 	defer ch.Close()
 	relayNudge := make(chan struct{}, 1)
 	e.mu.Lock()
