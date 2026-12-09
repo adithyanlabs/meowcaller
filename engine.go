@@ -125,6 +125,9 @@ type engineCall struct {
 	groupEpochTxID    uint32
 	hasGroupEpoch     bool
 	started           bool
+	peerLatency       map[string]uint32
+	latencyReady      bool
+	latencyTimer      *time.Timer
 	cancel            context.CancelFunc // tears down this call's media goroutine
 	waitingRoomCancel context.CancelFunc
 	inviteSelfDevice  groupCallDevice
@@ -952,6 +955,10 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 // relay election). It does not send the accept; Answer does.
 func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 	m := e.lookup(ev.CallID)
+	if m != nil && m.direction == CallDirectionOutgoing && !m.group {
+		e.recordPeerLatency(ev)
+		return
+	}
 	if m == nil || m.direction != CallDirectionIncoming {
 		return
 	}
@@ -987,6 +994,51 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			return
 		}
 	}
+}
+
+// recordPeerLatency keeps the latency the callee measured to each relay, so the caller
+// can allocate on the relay the callee is closest to and the relay can bridge both sides.
+func (e *engine) recordPeerLatency(ev *events.CallRelayLatency) {
+	rl := findChild(ev.Data, "relaylatency")
+	if rl == nil {
+		return
+	}
+	e.mu.Lock()
+	m := e.calls[ev.CallID]
+	if m == nil || m.started {
+		e.mu.Unlock()
+		return
+	}
+	if m.peerLatency == nil {
+		m.peerLatency = map[string]uint32{}
+	}
+	for i := range rl.GetChildren() {
+		te := &rl.GetChildren()[i]
+		if te.Tag != "te" {
+			continue
+		}
+		ag := te.AttrGetter()
+		name := ag.String("relay_name")
+		if lat := decodeLatency(ag.String("latency")); name != "" && lat > 0 {
+			m.peerLatency[name] = lat
+		}
+	}
+	callID := ev.CallID
+	if m.latencyTimer == nil {
+		m.latencyTimer = time.AfterFunc(300*time.Millisecond, func() { e.latencyDone(callID) })
+	} else {
+		m.latencyTimer.Reset(300 * time.Millisecond)
+	}
+	e.mu.Unlock()
+}
+
+func (e *engine) latencyDone(callID string) {
+	e.mu.Lock()
+	if m := e.calls[callID]; m != nil {
+		m.latencyReady = true
+	}
+	e.mu.Unlock()
+	e.maybeStartMedia(callID)
 }
 
 // onPreAccept records that the peer's device received and started preparing an outgoing call.
@@ -1744,6 +1796,8 @@ type relayEndpoint struct {
 	authTokenID uint32
 	isFNA       bool
 	addresses   []relayAddress
+	webTried    bool
+	offered     relayAddress
 }
 
 type relayData struct {
@@ -1751,6 +1805,8 @@ type relayData struct {
 	relayTokens   [][]byte // indexed <token id=…>
 	endpoints     []relayEndpoint
 	peerJID       types.JID
+	failed        map[int]bool
+	latency       map[string]uint32
 }
 
 func nodeBytes(n *waBinary.Node) []byte {
@@ -1913,25 +1969,89 @@ func parseRelayData(node *waBinary.Node) *relayData {
 // FNA-marked relay, so we must allocate on that same relay or the relay never bridges the
 // peer's media (the callee connects but hears nothing).
 func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
+	usable := func(i int) bool { return !rd.failed[i] && len(rd.endpoints[i].addresses) > 0 }
+	if !inbound && len(rd.latency) > 0 {
+		best := -1
+		var bestLatency uint32
+		for i := range rd.endpoints {
+			if !usable(i) {
+				continue
+			}
+			if lat, ok := rd.latency[rd.endpoints[i].relayName]; ok && (best < 0 || lat < bestLatency) {
+				best, bestLatency = i, lat
+			}
+		}
+		if best >= 0 {
+			return &rd.endpoints[best]
+		}
+	}
 	if inbound {
 		for i := range rd.endpoints {
-			if e := &rd.endpoints[i]; e.isFNA {
+			if e := &rd.endpoints[i]; usable(i) && e.isFNA {
 				return e
 			}
 		}
 	}
 	for i := range rd.endpoints {
-		if e := &rd.endpoints[i]; !e.isFNA && e.authTokenID != 0 {
+		if e := &rd.endpoints[i]; usable(i) && !e.isFNA && e.authTokenID != 0 {
 			return e
 		}
 	}
 	for i := range rd.endpoints {
-		if e := &rd.endpoints[i]; !e.isFNA {
+		if e := &rd.endpoints[i]; usable(i) && !e.isFNA {
 			return e
 		}
 	}
-	if len(rd.endpoints) > 0 {
-		return &rd.endpoints[0]
+	for i := range rd.endpoints {
+		if usable(i) {
+			return &rd.endpoints[i]
+		}
 	}
 	return nil
+}
+
+func webVariant(ep *relayEndpoint) (relayAddress, bool) {
+	if len(ep.addresses) == 0 {
+		return relayAddress{}, false
+	}
+	a := ep.addresses[0]
+	if ep.isFNA {
+		if a.port == 3478 {
+			return relayAddress{ipv4: a.ipv4, port: 3480}, true
+		}
+		return relayAddress{}, false
+	}
+	parts := strings.Split(a.ipv4, ".")
+	if len(parts) == 4 && parts[3] == "54" {
+		parts[3] = "57"
+		return relayAddress{ipv4: strings.Join(parts, "."), port: a.port}, true
+	}
+	return relayAddress{}, false
+}
+
+func (rd *relayData) markFailed(ep *relayEndpoint) {
+	if rd.failed == nil {
+		rd.failed = map[int]bool{}
+	}
+	for i := range rd.endpoints {
+		other := &rd.endpoints[i]
+		if len(other.addresses) > 0 && len(ep.addresses) > 0 && other.addresses[0] == ep.addresses[0] {
+			rd.failed[i] = true
+		}
+	}
+}
+
+func (rd *relayData) failedCount() int { return len(rd.failed) }
+
+func (rd *relayData) hasOtherThan(ep *relayEndpoint) bool {
+	for i := range rd.endpoints {
+		other := &rd.endpoints[i]
+		if rd.failed[i] || len(other.addresses) == 0 || len(ep.addresses) == 0 {
+			continue
+		}
+		if other.addresses[0] != ep.addresses[0] {
+			return true
+		}
+	}
+	return false
 }

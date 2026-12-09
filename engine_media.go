@@ -82,6 +82,19 @@ func (e *engine) maybeStartMedia(callID string) {
 		e.mu.Unlock()
 		return
 	}
+	if !m.group && m.direction == CallDirectionOutgoing && !m.latencyReady {
+		if m.latencyTimer == nil {
+			m.latencyTimer = time.AfterFunc(1500*time.Millisecond, func() { e.latencyDone(callID) })
+		}
+		e.mu.Unlock()
+		return
+	}
+	if !m.group && len(m.peerLatency) > 0 {
+		rd.latency = make(map[string]uint32, len(m.peerLatency))
+		for k, v := range m.peerLatency {
+			rd.latency[k] = v
+		}
+	}
 	m.started = true
 	mctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -144,20 +157,49 @@ func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 // NOT VALIDATED: live-relay only.
 func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
 	log := e.c.log
-	ep := getMediaRelayEndpoint(rd, inbound)
-	if ep == nil || len(ep.addresses) == 0 {
-		return nil, nil, fmt.Errorf("relay has no usable endpoint")
-	}
-	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
-	log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
-	e.c.diag.Emit("relay", map[string]any{
-		"event": "endpoint", "relay_name": ep.relayName,
-		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
-	})
-
-	ch, err := e.dialRelay(ctx, addr)
-	if err != nil {
-		return nil, nil, err
+	var ep *relayEndpoint
+	var ch *relay.RelayMediaChannel
+	for {
+		ep = getMediaRelayEndpoint(rd, inbound)
+		if ep == nil || len(ep.addresses) == 0 {
+			return nil, nil, fmt.Errorf("relay has no usable endpoint")
+		}
+		variant := false
+		if !ep.webTried {
+			ep.webTried = true
+			if alt, ok := webVariant(ep); ok {
+				ep.offered = ep.addresses[0]
+				ep.addresses[0] = alt
+				variant = true
+			}
+		}
+		addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
+		log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Bool("web_variant", variant).Msg("connecting media transport to relay")
+		e.c.diag.Emit("relay", map[string]any{
+			"event": "endpoint", "relay_name": ep.relayName,
+			"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
+		})
+		dialCtx, cancel := ctx, context.CancelFunc(func() {})
+		probe := variant || (rd.failedCount() == 0 && rd.hasOtherThan(ep))
+		if probe {
+			dialCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		var err error
+		ch, err = e.dialRelay(dialCtx, addr)
+		cancel()
+		if err == nil {
+			break
+		}
+		if variant {
+			ep.addresses[0] = ep.offered
+			log.Warn().Err(err).Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("web relay address unreachable, trying the offered one")
+			continue
+		}
+		if ctx.Err() != nil || !rd.hasOtherThan(ep) {
+			return nil, nil, err
+		}
+		log.Warn().Err(err).Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("relay unreachable, trying another relay")
+		rd.markFailed(ep)
 	}
 	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
 
