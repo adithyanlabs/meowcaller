@@ -478,7 +478,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			selfLID,
 			peerLID,
 			func() participantAudioDecoder {
-				return mlow.NewMlowDecoder(mlow.WithLogger(log))
+				dec := mlow.NewMlowDecoder(mlow.WithLogger(log))
+				if !inbound {
+					dec.EnableRedDetect()
+				}
+				return dec
 			},
 			WithLogger(log),
 		)

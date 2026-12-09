@@ -29,6 +29,11 @@ func newSmplDecoderState() *SmplDecoderState {
 type MlowDecoder struct {
 	state              *SmplDecoderState
 	redundancy         int32
+	detectRed          bool
+	redLatched         bool
+	redMatches         int
+	redSeen            int
+	redFirst           byte
 	droppedUnsupported uint32
 	log                zerolog.Logger
 }
@@ -37,6 +42,35 @@ type MlowDecoder struct {
 func NewMlowDecoder(opts ...Option) *MlowDecoder {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L36-L41
 	return &MlowDecoder{state: newSmplDecoderState(), log: resolveConfig(opts).log}
+}
+
+func (d *MlowDecoder) EnableRedDetect() {
+	d.detectRed = true
+}
+
+func (d *MlowDecoder) observeRed(payload []byte) {
+	if d.redSeen >= 60 {
+		d.detectRed = false
+		return
+	}
+	d.redSeen++
+	if len(payload) < 3 || payload[0] < 0x80 {
+		d.redMatches = 0
+		return
+	}
+	if _, err := DepackSplitRed(payload, d.log); err != nil {
+		d.redMatches = 0
+		return
+	}
+	if d.redMatches > 0 && payload[0] != d.redFirst {
+		d.redMatches = 0
+	}
+	d.redFirst = payload[0]
+	d.redMatches++
+	if d.redMatches >= 3 {
+		d.redLatched = true
+		d.log.Info().Uint8("marker", payload[0]).Msg("inbound MLow audio uses RED, unwrapping it")
+	}
 }
 
 // SetRedundancy sets the negotiated RED redundancy level (0 = bare frames).
@@ -75,7 +109,10 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 		return out
 	}
 	d.log.Trace().Int("payload_bytes", len(payload)).Int32("redundancy", d.redundancy).Msg("decode packet")
-	if d.redundancy > 0 {
+	if d.detectRed && !d.redLatched && d.redundancy == 0 {
+		d.observeRed(payload)
+	}
+	if d.redundancy > 0 || d.redLatched {
 		frames, err := DepackSplitRed(payload, d.log)
 		if err != nil {
 			d.log.Debug().Err(err).Int("payload_bytes", len(payload)).Msg("decode: RED depack failed, emitting silence")
